@@ -21,7 +21,7 @@
 
 ## 启动方式
 ```bash
-cd /tmp/workspace/weshell92/pyStudy/backend
+cd backend
 pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```

@@ -10,7 +10,7 @@ Python 学习网站 MVP 实现，按产品方案拆分为：
 ## 本地运行（后端）
 
 ```bash
-cd /tmp/workspace/weshell92/pyStudy/backend
+cd backend
 pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```

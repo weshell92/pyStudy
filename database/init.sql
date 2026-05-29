@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS daily_user_stats (
   dau INTEGER DEFAULT 0,
   new_users INTEGER DEFAULT 0,
   paid_users INTEGER DEFAULT 0,
+  -- arpu: Average Revenue Per User
   arpu REAL DEFAULT 0
 );
 

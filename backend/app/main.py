@@ -1,8 +1,11 @@
+import ast
 import hashlib
 import os
 import resource
 import secrets
 import subprocess
+import tempfile
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -11,7 +14,19 @@ from pydantic import BaseModel, EmailStr, Field
 
 from .db import get_conn, init_db
 
-app = FastAPI(title="Python Learning Website API", version="0.1.0")
+PENDING_REVIEW_FEEDBACK = "待点评"
+PBKDF2_ITERATIONS = 390000
+CODE_EXECUTION_TIMEOUT_SECONDS = 2
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    _ = app_instance
+    init_db()
+    yield
+
+
+app = FastAPI(title="Python Learning Website API", version="0.1.0", lifespan=lifespan)
 
 
 def now_iso() -> str:
@@ -61,29 +76,100 @@ class CommentCreateRequest(BaseModel):
     content: str
 
 
+class ProjectCreateRequest(BaseModel):
+    title: str
+    intro: str
+
+
+class ProjectSubmitRequest(BaseModel):
+    repo_url: str
+    demo_url: str
+
+
 def hash_password(raw_password: str) -> str:
-    return hashlib.sha256(raw_password.encode("utf-8")).hexdigest()
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS).hex()
+    return f"{salt}${digest}"
+
+
+def verify_password(raw_password: str, encoded_password: str) -> bool:
+    try:
+        salt, digest = encoded_password.split("$", 1)
+    except ValueError:
+        return False
+    candidate = hashlib.pbkdf2_hmac("sha256", raw_password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS).hex()
+    return secrets.compare_digest(candidate, digest)
 
 
 def _limit_resources() -> None:
-    resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
+    # 2s CPU / 256MB memory cap to limit per-run compute cost and reduce abuse risk.
+    resource.setrlimit(resource.RLIMIT_CPU, (CODE_EXECUTION_TIMEOUT_SECONDS, CODE_EXECUTION_TIMEOUT_SECONDS))
     resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
 
 
-def execute_python(code: str, stdin: str = "") -> dict:
-    process = subprocess.run(
-        ["python", "-I", "-S", "-c", code],
-        input=stdin,
-        text=True,
-        capture_output=True,
-        timeout=2,
-        preexec_fn=_limit_resources if os.name == "posix" else None,
-    )
-    return {
-        "status": "ok" if process.returncode == 0 else "runtime_error",
-        "stdout": process.stdout,
-        "stderr": process.stderr,
+def validate_user_code(code: str) -> Optional[str]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return str(exc)
+
+    forbidden_calls = {"eval", "exec", "__import__", "open", "compile"}
+    forbidden_modules = {
+        "os",
+        "sys",
+        "subprocess",
+        "socket",
+        "pathlib",
+        "shutil",
+        "ctypes",
+        "multiprocessing",
+        "threading",
+        "pickle",
+        "marshal",
+        "requests",
+        "urllib",
+        "importlib",
     }
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            module_names = [alias.name.split(".")[0] for alias in node.names]
+            if isinstance(node, ast.ImportFrom) and node.module:
+                module_names.append(node.module.split(".")[0])
+            if any(name in forbidden_modules for name in module_names):
+                return "Import of unsafe module is not allowed"
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in forbidden_calls:
+                return f"Call to `{node.func.id}` is not allowed"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"system", "popen"}:
+                return f"Call to `{node.func.attr}` is not allowed"
+    return None
+
+
+def execute_python(code: str, stdin: str = "") -> dict:
+    if os.name != "posix":
+        return {"status": "runtime_error", "stdout": "", "stderr": "Execution is only enabled on POSIX runtime"}
+    validation_error = validate_user_code(code)
+    if validation_error:
+        return {"status": "runtime_error", "stdout": "", "stderr": validation_error}
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        process = subprocess.run(
+            ["python", "-I", "-S", "-c", code],
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=CODE_EXECUTION_TIMEOUT_SECONDS,
+            cwd=tmp_dir,
+            preexec_fn=_limit_resources,
+            env={"PYTHONIOENCODING": "utf-8"},
+        )
+        error_message = "Runtime error" if process.returncode != 0 else ""
+        return {
+            "status": "ok" if process.returncode == 0 else "runtime_error",
+            "stdout": process.stdout,
+            "stderr": error_message,
+        }
 
 
 def get_current_user(authorization: Optional[str] = Header(default=None)) -> dict:
@@ -98,11 +184,6 @@ def get_current_user(authorization: Optional[str] = Header(default=None)) -> dic
     if not row:
         raise HTTPException(status_code=401, detail="Invalid token")
     return dict(row)
-
-
-@app.on_event("startup")
-def startup() -> None:
-    init_db()
 
 
 @app.get("/health")
@@ -136,7 +217,7 @@ def login(payload: LoginRequest):
         row = conn.execute(
             "SELECT id,password_hash FROM users WHERE email=?", (payload.email,)
         ).fetchone()
-        if not row or row["password_hash"] != hash_password(payload.password):
+        if not row or not verify_password(payload.password, row["password_hash"]):
             raise HTTPException(status_code=401, detail="Invalid credentials")
         token = secrets.token_urlsafe(32)
         conn.execute("INSERT INTO sessions(user_id,token,created_at) VALUES(?,?,?)", (row["id"], token, now_iso()))
@@ -186,6 +267,7 @@ def enroll_course(course_id: int, user=Depends(get_current_user)):
 
 @app.patch("/api/courses/{course_id}/progress")
 def update_progress(course_id: int, progress: int, user=Depends(get_current_user)):
+    # clamp to valid completion range [0, 100] for idempotent client updates
     progress = max(0, min(100, progress))
     completed_at = now_iso() if progress == 100 else None
     with get_conn() as conn:
@@ -253,7 +335,7 @@ def submit(problem_id: int, payload: SubmissionRequest, user=Depends(get_current
             )
 
         result_rows = conn.execute(
-            "SELECT testcase_id,passed,actual_output,error_msg FROM submission_results WHERE submission_id=? ORDER BY testcase_id",
+            "SELECT testcase_id,passed,actual_output FROM submission_results WHERE submission_id=? ORDER BY testcase_id",
             (submission_id,),
         ).fetchall()
 
@@ -261,21 +343,21 @@ def submit(problem_id: int, payload: SubmissionRequest, user=Depends(get_current
 
 
 @app.post("/api/projects")
-def create_project(title: str, intro: str, user=Depends(get_current_user)):
+def create_project(payload: ProjectCreateRequest, user=Depends(get_current_user)):
     with get_conn() as conn:
         cur = conn.execute(
             "INSERT INTO projects(title,level,track,intro,estimated_hours,status) VALUES(?,?,?,?,?,?)",
-            (title, "middle", "web", intro, 12, "published"),
+            (payload.title, "middle", "web", payload.intro, 12, "published"),
         )
-    return {"id": cur.lastrowid, "title": title}
+    return {"id": cur.lastrowid, "title": payload.title}
 
 
 @app.post("/api/projects/{project_id}/submit")
-def submit_project(project_id: int, repo_url: str, demo_url: str, user=Depends(get_current_user)):
+def submit_project(project_id: int, payload: ProjectSubmitRequest, user=Depends(get_current_user)):
     with get_conn() as conn:
         cur = conn.execute(
             "INSERT INTO project_submissions(user_id,project_id,repo_url,demo_url,score,feedback,submitted_at) VALUES(?,?,?,?,?,?,?)",
-            (user["id"], project_id, repo_url, demo_url, 0, "待点评", now_iso()),
+            (user["id"], project_id, payload.repo_url, payload.demo_url, 0, PENDING_REVIEW_FEEDBACK, now_iso()),
         )
     return {"id": cur.lastrowid}
 
